@@ -1,0 +1,355 @@
+\begin{frame}
+\titlepage
+\end{frame}
+
+\section*{Outline}
+\begin{frame}
+\tableofcontents
+\end{frame}
+
+\section{Background}
+\begin{frame}{Background}
+\begin{itemize}
+    \item Databases are optimized for specific workloads
+    \item Workloads differ, trade-offs determine choices
+    \item SQL used to be the default, then
+    NoSQL (MongoDB, InfluxDB, BigQuery, Hadoop), and now
+    industry
+    is returning to SQL
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Background: SQL}
+\begin{itemize}
+    \item ANSI Standard in 1986. ISO in 1987:
+    \begin{itemize}
+        \item Structured Query Language
+    \end{itemize}
+    \item Current standard is SQL:2023
+    \begin{itemize}
+        \item SQL:2023 → Property Graph Queries, Muti-Dim. Arrays
+        \item SQL:2016 → JSON, Polymorphic tables
+        \item SQL:2011 → Temporal DBs, Pipelined DML
+        \item SQL:2008 → Truncation, Fancy Sorting
+        \item SQL:2003 → XML, Windows, Sequences, Auto-Gen IDs.
+        \item SQL:1999 → Regex, Triggers, OO
+    \end{itemize}
+    \item Minimum if a DBMS says "it supports SQL": SQL-92
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{Background: SQL aggregates}
+\begin{verbatim}
+SELECT DeptID, SUM(SaleAmount)
+FROM Sales
+WHERE SaleDate = '2000-01-01'
+GROUP BY DeptID
+HAVING SUM(SaleAmount) > 1000
+\end{verbatim}
+\end{frame}
+
+
+\begin{frame}[fragile=singleslide]{Background: SQL/PGQ}
+\footnotesize\begin{verbatim}
+CREATE PROPERTY GRAPH financial_transactions
+    VERTEX TABLES (person, company, account)
+    EDGE TABLES (ownerof, transaction);
+
+SELECT owner_name,
+       SUM(amount) AS total_transacted
+FROM financial_transactions GRAPH_TABLE (
+  MATCH (p:person WHERE p.name = 'Alice')
+        -[:ownerof]-> (:account)
+        -[t:transaction]- (:account)
+        <-[:ownerof]- (owner:person|company)
+  COLUMNS (owner.name AS owner_name, t.amount AS amount)
+) AS ft
+GROUP BY owner_name;
+\end{verbatim}
+
+“Show me, for every person or company that has ever transacted with Alice’s account, the total amount of money involved in those transactions.”
+\end{frame}
+
+\begin{frame}{Distinct workload categories}
+\begin{itemize}
+    \item \textbf{On-Line Transaction Processing (OLTP)} \\
+    Fast operations that only read/update a small amount of data
+    each time.
+    \item \textbf{On-Line Analytical Processing (OLAP)} \\
+    Complex queries that read a lot of data to compute aggregates.
+    \item \textbf{Hybrid Transaction + Analytical Processing} \\
+    OLTP + OLAP together on the same database instance
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Distinct workload categories}
+\includegraphics[width=\textwidth]{images/olapoltp.jpg}
+\end{frame}
+
+\section{ClickHouse's design}
+\begin{frame}{ClickHouse on OLAP}
+\begin{itemize}
+    \item ClickHouse's design: In any trade-off, choose query speed
+    \item Read-heavy:
+    \begin{itemize}
+        \item Updates and deletes are slow
+        \item Inserts are expensive, insert in bulk
+        \item No transactions, no real ACID, no constraints
+    \end{itemize}
+    \item Complex queries:
+    \begin{itemize}
+        \item Store data for usage in parallel fashion
+        \item Avoid full-column scans, use special functions
+        \item Extensive "virtual table" functionality
+        \item CPU-native compression: LZ4, ZSTD
+        \item Search without decompressing useless data
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}{ClickHouse on Transactions}
+\begin{itemize}
+    \item ClickHouse's design: In any trade-off, choose query speed
+    \item Transaction support is experimental but not for ReplicatedMergeTree\footnote{
+        ReplicatedMergeTree is a table that is sharded over multiple servers and/or highly available
+    }
+    \item Async INSERT statements do not block on failure, if spread out over
+    multiple parts, some might succeed, some might fail
+    \item Avoid in-database constraints, as you might end up with partial data
+    \item Detach migrations from running updates, avoid data-migrations overall
+\end{itemize}
+\end{frame}
+
+\section{Using ClickHouse}
+\begin{frame}{1: Using ClickHouse}
+\begin{itemize}
+    \item Always use the "performance" scaling governor, do not use "on-demand": \\
+    {\tiny echo 'performance' $|$ sudo tee /sys/devices/system/cpu/cpu\*/cpufreq/scaling\_governor}
+    \item Ensure overcommit is enabled: \\
+    {\tiny echo 0 $|$ sudo tee /proc/sys/vm/overcommit\_memory}
+    \item The recommended amount of RAM is 32 GB or more, if using 16 GB or less, specific config is needed: \\
+    {\tiny https://clickhouse.com/docs/operations/tips\#using-less-than-16gb-of-ram}
+    \item Avoid using complex table engines and complex types (such as JSON) if not necessary
+    \item More tips:
+    {\tiny https://clickhouse.com/blog/common-getting-started-issues-with-clickhouse}
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{2: PARTITION, ORDER BY and COMPRESSION}
+\begin{verbatim}
+CREATE TABLE ontime_ref(
+ `Year` UInt16,
+ `Quarter` UInt8,
+ `Month` UInt8,
+ `FlightDate` Date,
+ `Carrier` FixedString(2),
+ ...
+)
+ENGINE = MergeTree
+PARTITION BY Year
+ORDER BY (Carrier, FlightDate)
+\end{verbatim}
+\end{frame}
+
+\begin{frame}{2: PARTITION, ORDER BY and COMPRESSION}
+\begin{itemize}
+    \item ORDER BY: Start with columns that have few unique values (like status, category, country) and end with columns that have many unique values (like user\_id, timestamp, session\_id)
+\end{itemize}
+\centering
+\includegraphics[width=\textwidth]{images/orderby.jpg}
+\end{frame}
+
+\begin{frame}{2: PARTITION, ORDER BY and COMPRESSION}
+\begin{itemize}
+    \item PARTITION by time, not by tenant
+    \item ClickHouse works best when you have at most 1000 partitions.
+\end{itemize}
+\centering
+\includegraphics[width=.8\textwidth]{images/parts.jpg}
+\end{frame}
+
+\begin{frame}{2: PARTITION, ORDER BY and COMPRESSION}
+\includegraphics[width=\textwidth]{images/partitioning.jpg}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{2: PARTITION, ORDER BY and COMPRESSION}
+\begin{verbatim}
+CREATE TABLE ontime_ref(...)
+ENGINE = MergeTree
+PARTITION BY Year
+ORDER BY (Carrier, FlightDate)
+TTL FlightDate + INTERVAL 6 MONTH
+        RECOMPRESS CODEC (ZSTD(1)),
+    FlightDate + INTERVAL 12 MONTH
+        RECOMPRESS CODEC (ZSTD(10))
+\end{verbatim}
+\end{frame}
+
+\begin{frame}{3: Avoid small INSERTs}
+\begin{itemize}
+    \item Batch INSERTs, keep the amount of writers low
+\end{itemize}
+\centering
+\includegraphics[width=.8\textwidth]{images/biginserts.jpg}
+\end{frame}
+
+\begin{frame}{3: Avoid small INSERTs: ASYNC}
+\begin{itemize}
+    \item Use asynchronous inserting when client-side batching
+    is not possible
+    \item Enable \texttt{async\_insert}, you can do this on the client
+    \item Enable \texttt{wait\_for\_async\_insert} to only return after
+    ClickHouse has flushed the buffer to disk
+\end{itemize}
+\end{frame}
+
+\begin{frame}{3: Avoid small INSERTs: QUEUE}
+\begin{itemize}
+    \item Alternatively, you can have ClickHouse consume a queue
+    \item NATS JetStream support added in ClickHouse 25.9
+    \item Documentation generally focuses on using Kafka, but the idea is the same:
+    \begin{itemize}
+        \item Clients publish data on JetStream
+        \item ClickHouse subscribes to the JetStream using virtual table expression
+        \item ClickHouse stores virtual table rows into MaterializedView
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}{3: Avoid small INSERTs: QUEUE}
+\includegraphics[width=\textwidth]{images/kafkatable.jpg}
+\end{frame}
+
+\begin{frame}{4: Avoid JOINs}
+\begin{itemize}
+    \item For example, if you have a table with IDs and TXNs, and one with IDs and Names
+    \item In OLTP, you use a LEFT JOIN and you have the Name in the query result
+    \item In ClickHouse, JOINs are SLOW!
+    \begin{itemize}
+        \item Except when the right table is very small
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}{4: Avoid JOINs}
+\begin{itemize}
+    \item If the right table is very small, you can do two things to optimize:
+    \begin{itemize}
+        \item Use a DICTIONARY
+        \item Re-order your query using a subquery
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{4: Avoid JOINs - DICTIONARY}
+\begin{itemize}
+    \item A DICTIONARY is a special kind of data structure which loads your
+        right-join table into memory.
+\end{itemize}
+\begin{verbatim}
+CREATE DICTIONARY id_name
+(
+ `ID` UInt64,
+ `Name` String
+)
+PRIMARY KEY ID
+SOURCE(... CLICKHOUSE, PostgreSQL, Flat-file, CSV ...)
+LIFETIME(MIN 180 MAX 300)
+LAYOUT(FLAT())
+\end{verbatim}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{4: Avoid JOINs - Reorder}
+\begin{verbatim}
+SELECT id, name, COUNT(*) c, sum(PowerUsage) ec
+FROM txn
+LEFT JOIN id_name ON txn.id = id_name.id
+GROUP BY id, name HAVING c > 1000
+ORDER BY ec DESC LIMIT 10
+...
+FROM (
+    SELECT id, any(name), COUNT(*) c, sum(PowerUsage) ec
+    FROM txn GROUP BY id HAVING c > 1000
+    ORDER BY ec DESC LIMIT 10
+) LEFT JOIN id_name ON txn.id = id_name.id
+\end{verbatim}
+\end{frame}
+
+\begin{frame}{4+: Avoid Self JOINs}
+\begin{itemize}
+    \item You might create a table with a "result" column
+    \item Then you JOIN on that "result" key so you can do separate
+    counts of the amount of "failed" and "success"
+    \item Instead, ClickHouse has aggregation functions which it can
+    execute in parallel, avoiding duplicate scans
+\end{itemize}
+\end{frame}
+
+\begin{frame}[fragile=singleslide]{4+: Avoid Self JOINs}
+\begin{verbatim}
+SELECT toYYYYMM(time) AS month,
+    countIf(result = 'failed') AS failed,
+    countIf(result = 'success') AS success,
+    minIf(energy, msg_type = 'success') AS min,
+    round(avgIf(energy, msg_type = 'success')) AS avg,
+    maxIf(energy, msg_type = 'success') AS max
+FROM transaction_multi WHERE user_id = 1
+GROUP BY month ORDER BY month ASC
+
+month  success failed min   avg max
+201901 44640   1      0     75  118.33
+201902 40320   0      68.09 81  93.98
+201903 15840   0      73.19 84  95.3
+\end{verbatim}
+\end{frame}
+
+\section{Closing remarks}
+\begin{frame}{Is ClickHouse the right solution?}
+\begin{itemize}
+   \item Try upgrading PostgreSQL - many performance improvements
+   \item Try using PARTITIONs in PostgreSQL
+   \item Try splitting up your PostgreSQL tables by time
+   \item Use EXPLAIN ANALYZE to see why queries are slow
+   \item Maybe it's worth it to host PostgreSQL yourself
+   and use extensions like TimescaleDB, pg\_mooncake or
+   pg\_duckdb
+   \item Consider storing your data in PostgreSQL or MongoDB
+   and streaming it to ClickHouse using CDC (PeerDB, Debezium)
+   so that ClickHouse is not your primary storage
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Is ClickHouse the right solution?}
+\begin{itemize}
+   \item Consider using modern analytical processing stores:
+   \begin{itemize}
+        \item Apache Iceberg / S3 Tables \& Polars or DuckDB as client
+        \item Redshift (managed OLAP from AWS)
+        \item DuckLake (Parquet files on S3, Metadata on PostgreSQL)
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Is ClickHouse the right solution?}
+\begin{itemize}
+    \item Consider other databases, on ClickBench:
+    \begin{itemize}
+        \item Umbra / CedarDB (Munchen): x2.25
+        \item Salesforce Hyper: ×4.45
+        \item MotherDuck Standard: x5.80
+        \item SingleStore: ×8.44
+        \item PostgreSQL with Mooncake: ×16.98
+        \item TimescaleDB: ×46.38
+        \item MongoDB: ×706.58
+        \item Vanilla PostgreSQL: ×2560.10
+    \end{itemize}
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Honorary Mention: TigerBeetle}
+\begin{itemize}
+    \item Fast-growing DBMS for Debit-Credit DBs
+    \item Data model consists of Accounts, Transfers, and ledgers.
+    \item Jepsen-proof consensus
+\end{itemize}
+\end{frame}
